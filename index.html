@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sumber Agung - Tunai / Non Tunai</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+*{box-sizing:border-box;font-family:system-ui,Arial,sans-serif}
+body{margin:0;background:#0f172a;color:#fff;padding:16px}
+.wrap{max-width:560px;margin:auto}
+h1{font-size:22px;margin:0;text-align:center}
+.sub{text-align:center;color:#94a3b8;font-size:13px;margin:6px 0 16px}
+.box{background:#1e293b;border:2px dashed #475569;border-radius:16px;padding:24px;text-align:center;cursor:pointer}
+input{display:none}
+.msg{margin:12px 0;text-align:center;font-size:13px;color:#fcd34d;word-break:break-all}
+.card{background:#1e293b;border-radius:16px;padding:16px;margin-top:12px}
+.big{font-size:32px;font-weight:800;margin:4px 0}
+.tunai{background:#14532d;border:1px solid #22c55e}
+.nontunai{background:#1e3a8a;border:1px solid #3b82f6}
+.label{font-size:12px;opacity:.8}
+.kasir{background:#0f172a;border-radius:12px;padding:12px;margin-top:10px}
+.row{display:flex;justify-content:space-between;font-size:14px;padding:3px 0}
+.debug{background:#000;border-radius:12px;padding:12px;font-size:11px;white-space:pre-wrap;word-break:break-all;color:#a5f3fc;max-height:220px;overflow:auto}
+.btn{background:#22c55e;color:#000;border:0;padding:10px 16px;border-radius:10px;font-weight:700;width:100%;margin-top:12px;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>🏪 SUMBER AGUNG</h1>
+<div class="sub">Android & Windows • Auto Detect • Tanpa Pilih Tabel</div>
+<label class="box" id="drop"><b>📂 KLIK DISINI<br>Upload .ZIP / .DB<br>Android / Windows</b><br><br><span style="font-size:13px;color:#94a3b8">Contoh: M2C1_..._windows.zip<br>M2C1_..._android.zip</span><input type="file" id="file" accept=".zip,.db,.sqlite,*"></label>
+<div class="msg" id="msg">Belum ada file.</div>
+<div id="hasil" style="display:none">
+  <div class="card"><div class="label">TOTAL • <span id="tgl"></span></div><div class="big" id="vTotal">Rp 0</div><div id="vStruk"></div></div>
+  <div class="card tunai"><div class="label">💵 TUNAI - UANG DI LACI</div><div class="big" id="vTunai">Rp 0</div><div style="font-size:12px;color:#bbf7d0" id="rumusTunai"></div></div>
+  <div class="card nontunai"><div class="label">💳 NON TUNAI</div><div class="big" id="vNon">Rp 0</div><div style="font-size:12px;color:#bfdbfe" id="rumusNon"></div></div>
+  <div class="card"><div class="label">PER KASIR</div><div id="listKasir"></div></div>
+  <div class="card"><div class="label">DEBUG - TABEL & KOLOM YANG KETEMU (buat benerin kalau masih 0)</div><div class="debug" id="debug"></div></div>
+  <button class="btn" onclick="document.getElementById('file').click()">Ganti File Lain</button>
+</div>
+</div>
+<script>
+let SQL, db;
+const fmt=n=>'Rp '+(Math.round(n||0)).toLocaleString('id-ID');
+const num=v=>{let x=parseFloat(v); return isNaN(x)?0:x;};
+async function init(){SQL=await initSqlJs({locateFile:f=>`https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/${f}`});} init();
+document.getElementById('file').addEventListener('change',e=>{if(e.target.files[0]) load(e.target.files[0])});
+document.getElementById('drop').addEventListener('dragover',e=>e.preventDefault());
+document.getElementById('drop').addEventListener('drop',e=>{e.preventDefault(); if(e.dataTransfer.files[0]) load(e.dataTransfer.files[0])});
+
+function pick(cols, list){ for(let c of list) if(cols.includes(c)) return c; return null; }
+
+async function load(file){
+  const msg=document.getElementById('msg');
+  msg.textContent='Membaca '+file.name+'...';
+  if(!SQL) await init();
+  try{
+    let buf, dbName=file.name;
+    if(file.name.toLowerCase().endsWith('.zip')){
+      msg.textContent='Ekstrak ZIP Windows / Android...';
+      const zip=await JSZip.loadAsync(await file.arrayBuffer());
+      const names=Object.keys(zip.files).filter(n=>!zip.files[n].dir);
+      let f=names.find(n=>n.toLowerCase().endsWith('.db'))||names.find(n=>n.toLowerCase().endsWith('.sqlite'))||names.find(n=>n.toLowerCase().endsWith('.sqlite3'));
+      if(!f){ msg.textContent='❌ Di ZIP tidak ada .db. Isi ZIP: '+names.join(', '); return; }
+      dbName=f; buf=new Uint8Array(await zip.files[f].async('arraybuffer'));
+      // kalau file di dalam zip masih .zip lagi (windows kadang double zip)
+      if(f.toLowerCase().endsWith('.zip')){
+        const zip2=await JSZip.loadAsync(buf);
+        const names2=Object.keys(zip2.files);
+        let f2=names2.find(n=>n.toLowerCase().endsWith('.db'));
+        if(f2){ buf=new Uint8Array(await zip2.files[f2].async('arraybuffer')); dbName=f2; }
+      }
+    } else { buf=new Uint8Array(await file.arrayBuffer()); }
+
+    db=new SQL.Database(buf);
+    const tables=db.exec("SELECT name FROM sqlite_master WHERE type='table'")[0].values.flat();
+    // JANGAN PILIH log_* SAMA SEKALI
+    const tablesNoLog = tables.filter(t=>!t.toLowerCase().startsWith('log_'));
+    // Prioritas: tx_tsale (Android) -> nik_trans (Windows) -> cari tabel yang ada kolom cash/total
+    let T='';
+    if(tables.includes('tx_tsale')) T='tx_tsale';
+    else if(tables.includes('nik_trans')) T='nik_trans';
+    else if(tables.includes('tsale')) T='tsale';
+    else {
+      // cari otomatis: tabel yang punya kolom cash + total
+      for(let t of tablesNoLog){
+        try{
+          const c=db.exec(`PRAGMA table_info(${t})`)[0].values.map(r=>r[1]);
+          if(c.includes('cash')||c.includes('total_faktur')||c.includes('total')){ T=t; break; }
+        }catch(e){}
+      }
+    }
+    if(!T){ msg.textContent='❌ Tabel penjualan tidak ketemu. Tabel: '+tables.join(', '); return; }
+
+    const cols=db.exec(`PRAGMA table_info(${T})`)[0].values.map(r=>r[1]);
+    // === AUTO DETECT NAMA KOLOM WINDOWS vs ANDROID ===
+    const cTotal = pick(cols, ['total_faktur','total','grand_total','total_value','bill_total','amount_total','total_bayar','subtotal']);
+    const cCash  = pick(cols, ['cash','tunai','pay_cash','cash_pay','uang_tunai','bayar_tunai','cash_amount']);
+    const cChange= pick(cols, ['change_pay','kembalian','change','kembali','change_amount']);
+    const cCashOut=pick(cols, ['cash_out','cashout','tarik_tunai']);
+    const cCard  = pick(cols, ['card','kartu','card_amount','pay_card','edc','debit','credit']);
+    const cWallet= pick(cols, ['wallet','qris','qr','ewallet','e_wallet','wallet_amount']);
+    const cSspC  = pick(cols, ['ssp_credit','ssp','ssp_amt']);
+    const cSspP  = pick(cols, ['ssp_paid']);
+    const cOl    = pick(cols, ['ol_payment','online','online_payment']);
+    const cRefund= pick(cols, ['refund','retur']);
+    const cFaktur= pick(cols, ['faktur','no_faktur','bon','no_bon','bill_no','no_struk','trans_no']);
+    const cDate  = pick(cols, ['date_tx','tanggal','tgl','date','trans_date','tgl_trans']);
+    const cTime  = pick(cols, ['time_tx','jam','time','waktu']);
+    const cUser  = pick(cols, ['user_id','kasir','nik','clerk','cashier','user','operator']);
+    const cStore = pick(cols, ['store_id','kode_toko','toko']);
+
+    const totalExpr = cTotal? cTotal : '0';
+    const cashExpr = cCash ? `(${cCash} - ${cChange?`COALESCE(${cChange},0)`:'0'} - ${cCashOut?`COALESCE(${cCashOut},0)`:'0'})` : '0';
+    const nonExpr = `(${cCard?`COALESCE(${cCard},0)`:'0'} + ${cWallet?`COALESCE(${cWallet},0)`:'0'} + ${cSspC?`COALESCE(${cSspC},0)`:'0'} + ${cSspP?`COALESCE(${cSspP},0)`:'0'} + ${cOl?`COALESCE(${cOl},0)`:'0'})`;
+    const dateExpr = cDate? `date(${cDate})` : "'-'";
+
+    const r=db.exec(`SELECT COUNT(*), SUM(${totalExpr}), SUM(${cashExpr}), SUM(${nonExpr}) FROM ${T}`)[0].values[0];
+    const struk=num(r[0]), total=num(r[1]), tunai=num(r[2]), non=num(r[3]);
+
+    let perKasir=[];
+    if(cUser){
+      const rk=db.exec(`SELECT ${cUser}, COUNT(*), SUM(${totalExpr}), SUM(${cashExpr}), SUM(${nonExpr}) FROM ${T} GROUP BY ${cUser} ORDER BY SUM(${totalExpr}) DESC`)[0];
+      rk.values.forEach(v=>perKasir.push({kasir:v[0]||'-',struk:num(v[1]),total:num(v[2]),tunai:num(v[3]),non:num(v[4])}));
+    }
+    let tgl='-';
+    try{ const rt=db.exec(`SELECT MIN(${dateExpr}), MAX(${dateExpr}) FROM ${T}`)[0].values[0]; tgl=rt[0]+' s/d '+rt[1]; }catch(e){}
+
+    document.getElementById('hasil').style.display='block';
+    document.getElementById('tgl').textContent=tgl+' • Tabel: '+T;
+    document.getElementById('vTotal').textContent=fmt(total);
+    document.getElementById('vTunai').textContent=fmt(tunai);
+    document.getElementById('vNon').textContent=fmt(non);
+    document.getElementById('vStruk').textContent=struk+' struk';
+    document.getElementById('rumusTunai').textContent='Dipake: '+(cCash||'-')+' - '+(cChange||'0')+' - '+(cCashOut||'0');
+    document.getElementById('rumusNon').textContent='Dipake: '+(cCard||'-')+' + '+(cWallet||'-')+' + '+(cSspC||'-')+' + '+(cSspP||'-')+' + '+(cOl||'-');
+    document.getElementById('listKasir').innerHTML=perKasir.map(k=>`<div class="kasir"><b>👤 ${k.kasir}</b> • ${k.struk} struk • Total ${fmt(k.total)}<div class="row"><span>💵 Tunai</span><b>${fmt(k.tunai)}</b></div><div class="row"><span>💳 Non Tunai</span><b>${fmt(k.non)}</b></div></div>`).join('')||'Tidak ada kasir';
+    document.getElementById('debug').textContent='FILE: '+dbName+'\nTABEL DIPAKE: '+T+'\nSEMUA TABEL: '+tables.join(', ')+'\n\nKOLOM DI '+T+':\n'+cols.join(', ')+'\n\nDETEKSI:\nTotal='+cTotal+'\nCash='+cCash+'\nChange='+cChange+'\nCashOut='+cCashOut+'\nCard='+cCard+'\nWallet='+cWallet+'\nSspCredit='+cSspC+'\nSspPaid='+cSspP+'\nOl='+cOl+'\nFaktur='+cFaktur+'\nDate='+cDate+'\nUser='+cUser;
+    msg.textContent='✅ Berhasil: '+dbName+' • Tabel: '+T+' • log_* diabaikan';
+    document.getElementById('hasil').scrollIntoView({behavior:'smooth'});
+  }catch(e){ msg.textContent='❌ Gagal: '+e.message; console.error(e); }
+}
+</script>
+</body>
+</html>
